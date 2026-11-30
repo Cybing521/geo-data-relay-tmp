@@ -13,13 +13,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install tabix and slice EBI eQTL Catalogue GTEx v8 Skin & Blood
+      - name: Install pysam and slice EBI eQTL Catalogue GTEx v8 Skin & Blood
         run: |
           set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq tabix
-          mkdir -p out
+          pip install -q pysam
+          mkdir -p out tbi
           python3 - << 'PY'
-          import csv, gzip, subprocess
+          import csv, gzip, urllib.request, pysam
           from concurrent.futures import ThreadPoolExecutor, as_completed
 
           coords = list(csv.DictReader(open("s05_candidate_coords.csv")))
@@ -29,50 +29,52 @@ jobs:
               "Whole_Blood":          "https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/sumstats/QTS000015/QTD000356/QTD000356.all.tsv.gz",
           }
 
-          # Detect chromosome naming & header per tissue
-          tissue_chr_prefix = {}
+          tissue_meta = {}
           hdr_line = None
           for tname, url in tissues.items():
-              hl = subprocess.run(["tabix", "-l", url], capture_output=True, text=True, timeout=30)
-              print(tname, "tabix -l rc=", hl.returncode, "chroms=", hl.stdout.splitlines()[:4], "err=", hl.stderr.strip())
-              if hl.returncode != 0:
-                  raise RuntimeError(f"tabix -l failed for {tname}: {hl.stderr}")
-              chroms = hl.stdout.splitlines()
-              tissue_chr_prefix[tname] = "chr" if any(c.startswith("chr") for c in chroms) else ""
+              tbi_fp = f"tbi/{tname}.tbi"
+              urllib.request.urlretrieve(url + ".tbi", tbi_fp)
+              with pysam.TabixFile(url, index=tbi_fp) as tb:
+                  contigs = list(tb.contigs)
+                  if hdr_line is None and tb.header:
+                      hdr_line = tb.header[-1]
               if hdr_line is None:
-                  hh = subprocess.run(["tabix", "-H", url], capture_output=True, text=True, timeout=30)
-                  if hh.returncode == 0 and hh.stdout:
-                      hdr_line = hh.stdout.strip().splitlines()[-1]
+                  # Fallback header from first 1 line of stream
+                  import zlib
+                  req = urllib.request.Request(url, headers={"Range": "bytes=0-8192"})
+                  raw = urllib.request.urlopen(req, timeout=20).read()
+                  txt = zlib.decompress(raw, 16 + zlib.MAX_WBITS).decode("utf-8", "ignore")
+                  hdr_line = txt.splitlines()[0]
+              pref = "chr" if any(c.startswith("chr") for c in contigs) else ""
+              print(tname, "contigs head:", contigs[:4], "pref:", repr(pref))
+              tissue_meta[tname] = (url, tbi_fp, pref)
 
-          def fetch_one(tname, url, gene, ens, ch, ws, we):
-              c_str = f"{tissue_chr_prefix[tname]}{ch}"
-              reg = f"{c_str}:{ws}-{we}"
-              res = subprocess.run(["tabix", url, reg], capture_output=True, text=True, timeout=60)
-              if res.returncode != 0:
-                  return [], f"{tname}/{gene}: rc={res.returncode} {res.stderr.strip()}"
+          if not hdr_line:
+              hdr_line = "molecular_trait_id\tchromosome\tposition\tref\talt\tvariant\tma_samples\tmaf\tpvalue\tbeta\tse\ttype\tac\tan\tr2\tmolecular_trait_object_id\tgene_id\tmedian_tpm\trsid"
+
+          def fetch_one(tname, url, tbi_fp, pref, gene, ens, ch, ws, we):
+              c_str = f"{pref}{ch}"
               out = []
-              for ln in res.stdout.splitlines():
-                  if ens in ln:
-                      out.append(f"{tname}\t{gene}\t{ln}\n")
-              return out, ""
+              with pysam.TabixFile(url, index=tbi_fp) as tb:
+                  for ln in tb.fetch(c_str, max(0, int(ws)-1), int(we)):
+                      if ens in ln:
+                          out.append(f"{tname}\t{gene}\t{ln}\n")
+              return out
 
           with gzip.open("out/gtex_v8_eqtl_65targets.tsv.gz", "wt") as fout:
-              fout.write("tissue\tgene_symbol\t" + hdr_line + "\n")
+              fout.write("tissue\tgene_symbol\t" + hdr_line.lstrip("#") + "\n")
               tasks = []
-              with ThreadPoolExecutor(max_workers=10) as ex:
-                  for tname, url in tissues.items():
+              with ThreadPoolExecutor(max_workers=8) as ex:
+                  for tname, (url, tbi_fp, pref) in tissue_meta.items():
                       for r in coords:
-                          tasks.append(ex.submit(fetch_one, tname, url, r["gene"], r["ensembl_id"], r["chr"], r["win_start"], r["win_end"]))
+                          tasks.append(ex.submit(fetch_one, tname, url, tbi_fp, pref, r["gene"], r["ensembl_id"], r["chr"], r["win_start"], r["win_end"]))
                   total_rows = 0
-                  errs = []
                   for fu in as_completed(tasks):
-                      rows, err = fu.result()
-                      if err:
-                          errs.append(err)
+                      rows = fu.result()
                       total_rows += len(rows)
                       for ln in rows:
                           fout.write(ln)
-              print("Total eQTL cis rows sliced:", total_rows, "| errors:", len(errs), errs[:5])
+              print("Total eQTL cis rows sliced:", total_rows)
               assert total_rows > 10000, f"Too few eQTL rows: {total_rows}"
           PY
           ls -lh out/
