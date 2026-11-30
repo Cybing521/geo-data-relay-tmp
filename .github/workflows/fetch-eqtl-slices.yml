@@ -19,7 +19,7 @@ jobs:
           pip install -q pysam
           mkdir -p out tbi
           python3 - << 'PY'
-          import csv, gzip, urllib.request, pysam
+          import csv, gzip, zlib, urllib.request, pysam
           from concurrent.futures import ThreadPoolExecutor, as_completed
 
           coords = list(csv.DictReader(open("s05_candidate_coords.csv")))
@@ -39,12 +39,11 @@ jobs:
                   if hdr_line is None and tb.header:
                       hdr_line = tb.header[-1]
               if hdr_line is None:
-                  # Fallback header from first 1 line of stream
-                  import zlib
-                  req = urllib.request.Request(url, headers={"Range": "bytes=0-8192"})
+                  req = urllib.request.Request(url, headers={"Range": "bytes=0-32768"})
                   raw = urllib.request.urlopen(req, timeout=20).read()
-                  txt = zlib.decompress(raw, 16 + zlib.MAX_WBITS).decode("utf-8", "ignore")
-                  hdr_line = txt.splitlines()[0]
+                  dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                  txt = dec.decompress(raw).decode("utf-8", "ignore")
+                  hdr_line = txt.splitlines()[0] if txt.splitlines() else None
               pref = "chr" if any(c.startswith("chr") for c in contigs) else ""
               print(tname, "contigs head:", contigs[:4], "pref:", repr(pref))
               tissue_meta[tname] = (url, tbi_fp, pref)
