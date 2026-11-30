@@ -1,0 +1,87 @@
+name: fetch-eqtl-slices
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fetch-eqtl-slices.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tabix and slice EBI eQTL Catalogue GTEx v8 Skin & Blood
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq tabix
+          mkdir -p out
+          python3 - << 'PY'
+          import csv, gzip, subprocess
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+
+          coords = list(csv.DictReader(open("s05_candidate_coords.csv")))
+          tissues = {
+              "Skin_Not_Sun_Exposed": "https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/sumstats/QTS000015/QTD000311/QTD000311.all.tsv.gz",
+              "Skin_Sun_Exposed":     "https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/sumstats/QTS000015/QTD000316/QTD000316.all.tsv.gz",
+              "Whole_Blood":          "https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/sumstats/QTS000015/QTD000356/QTD000356.all.tsv.gz",
+          }
+
+          # Detect chromosome naming & header per tissue
+          tissue_chr_prefix = {}
+          hdr_line = None
+          for tname, url in tissues.items():
+              hl = subprocess.run(["tabix", "-l", url], capture_output=True, text=True, timeout=30)
+              print(tname, "tabix -l rc=", hl.returncode, "chroms=", hl.stdout.splitlines()[:4], "err=", hl.stderr.strip())
+              if hl.returncode != 0:
+                  raise RuntimeError(f"tabix -l failed for {tname}: {hl.stderr}")
+              chroms = hl.stdout.splitlines()
+              tissue_chr_prefix[tname] = "chr" if any(c.startswith("chr") for c in chroms) else ""
+              if hdr_line is None:
+                  hh = subprocess.run(["tabix", "-H", url], capture_output=True, text=True, timeout=30)
+                  if hh.returncode == 0 and hh.stdout:
+                      hdr_line = hh.stdout.strip().splitlines()[-1]
+
+          def fetch_one(tname, url, gene, ens, ch, ws, we):
+              c_str = f"{tissue_chr_prefix[tname]}{ch}"
+              reg = f"{c_str}:{ws}-{we}"
+              res = subprocess.run(["tabix", url, reg], capture_output=True, text=True, timeout=60)
+              if res.returncode != 0:
+                  return [], f"{tname}/{gene}: rc={res.returncode} {res.stderr.strip()}"
+              out = []
+              for ln in res.stdout.splitlines():
+                  if ens in ln:
+                      out.append(f"{tname}\t{gene}\t{ln}\n")
+              return out, ""
+
+          with gzip.open("out/gtex_v8_eqtl_65targets.tsv.gz", "wt") as fout:
+              fout.write("tissue\tgene_symbol\t" + hdr_line + "\n")
+              tasks = []
+              with ThreadPoolExecutor(max_workers=10) as ex:
+                  for tname, url in tissues.items():
+                      for r in coords:
+                          tasks.append(ex.submit(fetch_one, tname, url, r["gene"], r["ensembl_id"], r["chr"], r["win_start"], r["win_end"]))
+                  total_rows = 0
+                  errs = []
+                  for fu in as_completed(tasks):
+                      rows, err = fu.result()
+                      if err:
+                          errs.append(err)
+                      total_rows += len(rows)
+                      for ln in rows:
+                          fout.write(ln)
+              print("Total eQTL cis rows sliced:", total_rows, "| errors:", len(errs), errs[:5])
+              assert total_rows > 10000, f"Too few eQTL rows: {total_rows}"
+          PY
+          ls -lh out/
+      - name: Upload release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release delete eqtl-slices-v2 --yes --cleanup-tag || true
+          gh release create eqtl-slices-v2 --title "GTEx v8 eQTL 65-target cis slices v2" --notes "Temporary relay."
+          gh release upload eqtl-slices-v2 out/* --clobber
