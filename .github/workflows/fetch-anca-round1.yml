@@ -1,0 +1,63 @@
+name: fetch-anca-round1
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fetch-anca-round1.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  spatial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch GSE250138 & GSE294965 and upload release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          B=https://ftp.ncbi.nlm.nih.gov/geo/series
+          curl -fL --retry 8 --retry-delay 5 -o out/GSE250138_anca_and_ctrl_samples_processed.h5ad "$B/GSE250nnn/GSE250138/suppl/GSE250138_anca_and_ctrl_samples_processed.h5ad"
+          curl -fL --retry 8 --retry-delay 5 -o out/GSE294965_processed_data.h5ad "$B/GSE294nnn/GSE294965/suppl/GSE294965_processed_data.h5ad"
+          cd out
+          sha256sum GSE250138_anca_and_ctrl_samples_processed.h5ad GSE294965_processed_data.h5ad > SHA256SUMS_spatial
+          split -b 1500m -d -a 2 GSE250138_anca_and_ctrl_samples_processed.h5ad GSE250138_anca_and_ctrl_samples_processed.h5ad.part_
+          rm -f GSE250138_anca_and_ctrl_samples_processed.h5ad
+          split -b 1500m -d -a 2 GSE294965_processed_data.h5ad GSE294965_processed_data.h5ad.part_
+          rm -f GSE294965_processed_data.h5ad
+          ls -lh
+          gh release delete anca-round1-spatial --yes --cleanup-tag || true
+          gh release create anca-round1-spatial --title "ANCA Round 1 Spatial" --notes "Spatial h5ad relays"
+          gh release upload anca-round1-spatial * --clobber
+
+  snrna:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h
+      - name: Stream-fetch and split GSE303481
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cd out
+          URL="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE303nnn/GSE303481/suppl/GSE303481_NucSeq_Integrated.h5ad"
+          curl -fL --retry 8 --retry-delay 5 -o GSE303481_NucSeq_Integrated.h5ad "$URL"
+          ls -lh
+          sha256sum GSE303481_NucSeq_Integrated.h5ad > SHA256SUMS_snrna
+          split -b 1500m -d -a 2 GSE303481_NucSeq_Integrated.h5ad GSE303481_NucSeq_Integrated.h5ad.part_
+          rm -f GSE303481_NucSeq_Integrated.h5ad
+          ls -lh
+          gh release delete anca-round1-snrna --yes --cleanup-tag || true
+          gh release create anca-round1-snrna --title "ANCA Round 1 snRNA" --notes "GSE303481 h5ad parts"
+          gh release upload anca-round1-snrna * --clobber
